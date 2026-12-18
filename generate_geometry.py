@@ -15,7 +15,7 @@ parser = argparse.ArgumentParser(
     description="Generate a sarcomere cell geometry (with nuclei and an optional ECM layer)."
 )
 parser.add_argument("-c", "--cell-id", type=int, default=0,
-                    help="cell number; also the random seed (default: 0)")
+                    help="cell number, used in the filename (default: 0)")
 parser.add_argument("-n", "--num-nuclei", type=int, default=1, choices=[0, 1, 2],
                     help="number of nuclei, 0 = none (default: 1)")
 parser.add_argument("-i", "--idealized", action="store_true",
@@ -23,17 +23,24 @@ parser.add_argument("-i", "--idealized", action="store_true",
 parser.add_argument("-e", "--ecm-width", type=float, default=1.0,
                     help="thickness of the ECM layer around the cell, in the same units "
                          "as the sarcomere length (about 2); 0 = no ECM (default: 1.0)")
-parser.add_argument("-s", "--seed", type=int, default=None,
-                    help="random seed for the geometry variation (default: the cell id). "
+parser.add_argument("-a", "--amp", type=float, default=None,
+                    help="amplitude of the smooth sine variation of the sarcomere lengths, which "
+                         "bends the cell and sets the angle dispersion (for a smooth cell, 0.01 gives a mean "
+                         "sarcomere angle of about 6 degrees, 0.02 gives 13, 0.04 gives 25). "
+                         "Default: 0 for idealized cells, random between 0 and 0.04 otherwise. "
                          "If given, it is added to the filename.")
+parser.add_argument("-s", "--seed", type=int, default=None,
+                    help="random seed for the geometry variation (default: none, so every run "
+                         "is different). If given, it is also added to the filename.")
 args = parser.parse_args()
 
 cell_ID = args.cell_id
 num_nuclei = args.num_nuclei
 idealized = args.idealized
 ecm_width = args.ecm_width
-seed = args.seed if args.seed is not None else cell_ID
-np.random.seed(seed)    # also fixes the (small) random nucleus size in idealized cells
+seed = args.seed
+if seed is not None:    # without --seed, numpy's own random start is used
+    np.random.seed(seed)
 
 H = 1.0
 zline_width = 0.2
@@ -51,11 +58,14 @@ if idealized:
 else:
     num_sarcomeres = np.random.randint(45, 57)
     num_rows = np.random.randint(14, 23)
-    amp = np.random.uniform(0, 0.015)
+    amp = np.random.uniform(0, 0.04)     # drawn even if --amp is given, so a seed gives the same rest
     phase_shift = np.pi / 3
     length_variation = 0.005
     length_variation_top = 0.025
     length_variation_bottom = 0.025
+
+if args.amp is not None:
+    amp = args.amp
 
 
 mesh_size = 0.7
@@ -546,8 +556,9 @@ subdomain_ids[subdomain_ids == ECM_TMP_TAG] = ECM_TAG
 # ECM thickness goes in the filename (decimal point written as "p"), e.g.
 # cell_3_with_1_nuclei_ecm_0p5; no ECM keeps the original name.
 ecm_suffix = f"_ecm_{ecm_width:g}".replace(".", "p") if ecm_width > 0 else ""
-seed_suffix = f"_seed_{args.seed}" if args.seed is not None else ""
-fname_core = f"{output_folder}/cell_{cell_ID}_with_{num_nuclei}_nuclei{ecm_suffix}{seed_suffix}"
+amp_suffix = f"_amp_{args.amp:g}".replace(".", "p") if args.amp is not None else ""
+seed_suffix = f"_seed_{seed}" if seed is not None else ""
+fname_core = f"{output_folder}/cell_{cell_ID}_with_{num_nuclei}_nuclei{ecm_suffix}{amp_suffix}{seed_suffix}"
 fname_h5 = fname_core+".h5"
 with df.HDF5File(mesh.mpi_comm(), fname_h5, "w") as out:
     out.write(mesh, "mesh")
@@ -566,7 +577,7 @@ theta_values = [nd["theta_rot"] for nd in nucleus_defs]
 angles_nuclei = np.array(theta_values)
 radi_nuclei = np.array([rx, ry])
 
-nuclei_data = {"angles" : angles_nuclei, "radi" : radi_nuclei}
+nuclei_data = {"angles" : angles_nuclei, "radi" : radi_nuclei, "seed" : seed}
 print("nucleus data", nuclei_data)
 fname_nuclei = fname_core+"_nuclei_angles.npy"
 np.save(fname_nuclei, nuclei_data)
@@ -576,3 +587,4 @@ print("  mesh + subdomains:", fname_h5)
 print("  for ParaView:     ", fname_pvd)
 print("  sarcomere angles: ", fname_npy)
 print("  nucleus data:     ", fname_nuclei)
+print("  random seed:      ", seed if seed is not None else "none (not reproducible)")
