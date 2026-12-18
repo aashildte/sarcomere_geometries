@@ -1,10 +1,14 @@
 #!/bin/bash
+# Idealized cells with 0, 1 and 2 nuclei, and spatially varying cells with
+# 0, 1 and 2 nuclei. All six runs go in parallel.
+# Change ECM_WIDTH to try other ECM thicknesses (0 = no ECM).
 
-python generate_geometry.py 0 1 True
-python generate_geometry.py 0 2 True
+ECM_WIDTH=1.0
 
-for i in 1 2 3 4 5 6 7 8
+for nuclei in 0 1 2
 do
-	python generate_geometry.py $i 1 False
-	python generate_geometry.py $i 2 False
+	python generate_geometry.py --cell-id 0 --num-nuclei $nuclei --idealized --ecm-width $ECM_WIDTH &
+	python generate_geometry.py --cell-id 1 --num-nuclei $nuclei --ecm-width $ECM_WIDTH &
 done
+
+wait

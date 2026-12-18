@@ -5,15 +5,35 @@ import numpy as np
 from gmshnics.interopt import msh_gmsh_model, mesh_from_gmsh
 import dolfin as df
 import matplotlib.pyplot as plt
-import sys
+import argparse
 
 # -------------------------
 # Parameters
 # -------------------------
 
-cell_ID = sys.argv[1]
-num_nuclei = int(sys.argv[2])
-idealized = eval(sys.argv[3])
+parser = argparse.ArgumentParser(
+    description="Generate a sarcomere cell geometry (with nuclei and an optional ECM layer)."
+)
+parser.add_argument("-c", "--cell-id", type=int, default=0,
+                    help="cell number; also the random seed (default: 0)")
+parser.add_argument("-n", "--num-nuclei", type=int, default=1, choices=[0, 1, 2],
+                    help="number of nuclei, 0 = none (default: 1)")
+parser.add_argument("-i", "--idealized", action="store_true",
+                    help="idealized, regular geometry (default: random variation)")
+parser.add_argument("-e", "--ecm-width", type=float, default=1.0,
+                    help="thickness of the ECM layer around the cell, in the same units "
+                         "as the sarcomere length (about 2); 0 = no ECM (default: 1.0)")
+parser.add_argument("-s", "--seed", type=int, default=None,
+                    help="random seed for the geometry variation (default: the cell id). "
+                         "If given, it is added to the filename.")
+args = parser.parse_args()
+
+cell_ID = args.cell_id
+num_nuclei = args.num_nuclei
+idealized = args.idealized
+ecm_width = args.ecm_width
+seed = args.seed if args.seed is not None else cell_ID
+np.random.seed(seed)    # also fixes the (small) random nucleus size in idealized cells
 
 H = 1.0
 zline_width = 0.2
@@ -29,7 +49,6 @@ if idealized:
     length_variation_top = 0.0
     length_variation_bottom = 0.0
 else:
-    np.random.seed(int(sys.argv[1]))
     num_sarcomeres = np.random.randint(45, 57)
     num_rows = np.random.randint(14, 23)
     amp = np.random.uniform(0, 0.015)
@@ -50,6 +69,9 @@ CYTO_TAG = 3000
 CONN_TAG = 4000
 NUCLEUS1_TAG = 5001
 NUCLEUS2_TAG = 5002
+ECM_TAG = 0     # extracellular space = ID 0 in the material model
+ECM_TMP_TAG = 9999   # gmsh tag used while meshing, set to ECM_TAG afterwards
+                     # (a physical group with tag 0 may be dropped or renumbered)
 
 # -------------------------
 # Init gmsh
@@ -109,6 +131,42 @@ def point_in_poly(point, poly):
         if intersect:
             inside = not inside
     return inside
+
+def offset_polygon(poly, width):
+    """Moves every vertex of a polygon outward by `width` (measured
+    perpendicular to the edges, mitre joins at the corners). Works for either
+    orientation of the vertices."""
+    poly = np.asarray(poly, dtype=float)
+    # make the polygon counterclockwise (positive signed area), so that
+    # the right-hand normal of each edge points outward
+    x, y = poly[:, 0], poly[:, 1]
+    if 0.5 * np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y) < 0:
+        poly = poly[::-1]
+    n = len(poly)
+    out = []
+    for i in range(n):
+        d1 = poly[i] - poly[i - 1]
+        d2 = poly[(i + 1) % n] - poly[i]
+        n1 = np.array([d1[1], -d1[0]]) / np.linalg.norm(d1)    # outward normals
+        n2 = np.array([d2[1], -d2[0]]) / np.linalg.norm(d2)
+        out.append(poly[i] + width * (n1 + n2) / (1.0 + np.dot(n1, n2)))
+    return np.array(out)
+
+def build_ecm_surface(width):
+    """ECM layer following the outline of the cell: bottom edge of the first
+    row, top edge of the last row, and the straight ends, offset outward."""
+    def chain(lines):
+        ids = [line_endpoints[lines[0]][0]] + [line_endpoints[l][1] for l in lines]
+        return [coords_dict[i] for i in ids]
+
+    bottom = chain(row_bottom_lines[0])             # left -> right
+    top = chain(row_top_lines[-1])[::-1]            # right -> left
+    outline = offset_polygon(bottom + top, width)
+
+    pts = [gmsh.model.occ.add_point(x, y, 0.0, mesh_size) for x, y in outline]
+    lines = [gmsh.model.occ.add_line(pts[i], pts[(i + 1) % len(pts)]) for i in range(len(pts))]
+    loop = gmsh.model.occ.add_curve_loop(lines)
+    return gmsh.model.occ.add_plane_surface([loop])
 
 def build_nucleus_ellipse(row_idx, sarc_idx):
     top_line = row_top_lines[row_idx][sarc_idx]
@@ -196,7 +254,7 @@ for r in range(num_rows):
     for i in range(num_sarcomeres):
         bl_coord, tl_coord = coords_dict[prev_bl], coords_dict[prev_tl]
         edge_vec = tl_coord - bl_coord
-        perp_angle = np.arctan2(edge_vec[1], edge_vec[0]) + np.pi/2
+        perp_angle = np.arctan2(edge_vec[1], edge_vec[0]) - np.pi/2    # rows grow toward +x
         bottom_len, top_len = bottom_lengths_ref[i], top_lengths_ref[i]
 
         dx_b, dy_b = bottom_len*np.cos(perp_angle), bottom_len*np.sin(perp_angle)
@@ -221,7 +279,7 @@ for r in range(num_rows):
 
         if i < num_sarcomeres-1:
             right_vec = tr_coords - br_coords
-            perp_vec = np.array([-right_vec[1], right_vec[0]])/np.linalg.norm(right_vec)
+            perp_vec = np.array([right_vec[1], -right_vec[0]])/np.linalg.norm(right_vec)   # +x side
             offset = perp_vec*zline_width
             zbr_coords, ztr_coords = br_coords + offset, tr_coords + offset
             zbr_id = gmsh.model.occ.add_point(*zbr_coords, 0, mesh_size)
@@ -261,7 +319,15 @@ for r in range(num_rows-1):
 # Compute nucleus size
 # -------------------------
 
-if num_nuclei == 1:
+if num_nuclei == 0:
+
+    # no nuclei; rx, ry only used for the saved nucleus data
+    rx = ry = 0.0
+    nucleus_defs = []
+    nucleus_surfaces = []
+    all_ellipse_lines = []
+
+elif num_nuclei == 1:
     
     all_points = np.array(list(coords_dict.values()))
     min_xy, max_xy = np.min(all_points, axis=0), np.max(all_points, axis=0)
@@ -314,15 +380,16 @@ else:
 # -------------------------
 # Mesh size field
 # -------------------------
-gmsh.model.mesh.field.add("Distance", 1)
-gmsh.model.mesh.field.setNumbers(1, "EdgesList", all_ellipse_lines)
-gmsh.model.mesh.field.add("Threshold", 2)
-gmsh.model.mesh.field.setNumber(2, "InField", 1)
-gmsh.model.mesh.field.setNumber(2, "SizeMin", nucleus_mesh_size)
-gmsh.model.mesh.field.setNumber(2, "SizeMax", mesh_size)
-gmsh.model.mesh.field.setNumber(2, "DistMin", 0.0)
-gmsh.model.mesh.field.setNumber(2, "DistMax", sizefield_dist_max)
-gmsh.model.mesh.field.setAsBackgroundMesh(2)
+if all_ellipse_lines:      # refine around the nuclei, if there are any
+    gmsh.model.mesh.field.add("Distance", 1)
+    gmsh.model.mesh.field.setNumbers(1, "EdgesList", all_ellipse_lines)
+    gmsh.model.mesh.field.add("Threshold", 2)
+    gmsh.model.mesh.field.setNumber(2, "InField", 1)
+    gmsh.model.mesh.field.setNumber(2, "SizeMin", nucleus_mesh_size)
+    gmsh.model.mesh.field.setNumber(2, "SizeMax", mesh_size)
+    gmsh.model.mesh.field.setNumber(2, "DistMin", 0.0)
+    gmsh.model.mesh.field.setNumber(2, "DistMax", sizefield_dist_max)
+    gmsh.model.mesh.field.setAsBackgroundMesh(2)
 
 # -------------------------
 # Fragment & synchronize
@@ -344,9 +411,22 @@ for s in all_original_surfaces:
 
 sarco_tag_map = {s: i + 1 for i, s in enumerate(sarcomere_surfaces)}
 entities = [(2, s) for s in all_original_surfaces + nucleus_surfaces]
-gmsh.model.occ.fragment(entities, [])
+
+# ECM: a layer of width ecm_width following the outline of the cell, fragmented
+# together with the cell. The parts that do not overlap any cell surface are the ECM.
+if ecm_width > 0:
+    ecm_surface = build_ecm_surface(ecm_width)
+    entities.append((2, ecm_surface))
+
+_, out_map = gmsh.model.occ.fragment(entities, [])
 gmsh.model.occ.synchronize()
 all_surfs_after = [t for d, t in gmsh.model.getEntities(2)]
+
+ecm_fragments = []
+if ecm_width > 0:
+    cell_children = {c for children in out_map[:-1] for c in children}
+    ecm_fragments = [t for (d, t) in out_map[-1] if (d, t) not in cell_children]
+ecm_fragment_set = set(ecm_fragments)
 
 
 frag_centroids = {s: surface_centroid_2d(s) for s in all_surfs_after}
@@ -370,6 +450,8 @@ nucleus_fragments_0 = []
 nucleus_fragments_1 = []
 
 for frag in all_surfs_after:
+    if frag in ecm_fragment_set:
+        continue
     com = frag_centroids[frag]
     if com is None:
         nearest_orig = min(
@@ -440,6 +522,8 @@ if cyto_fragments:
     gmsh.model.addPhysicalGroup(2, cyto_fragments, tag=CYTO_TAG)
 if conn_fragments:
     gmsh.model.addPhysicalGroup(2, conn_fragments, tag=CONN_TAG)
+if ecm_fragments:
+    gmsh.model.addPhysicalGroup(2, ecm_fragments, tag=ECM_TMP_TAG)
 if nucleus_fragments_0:
     gmsh.model.addPhysicalGroup(2, nucleus_fragments_0, tag=NUCLEUS1_TAG)
 if nucleus_fragments_1:
@@ -453,7 +537,17 @@ if nucleus_fragments_1:
 nodes, topologies = msh_gmsh_model(gmsh.model, 2)
 mesh, entity_fs = mesh_from_gmsh(nodes, topologies)
 
-fname_core = f"{output_folder}/cell_{cell_ID}_with_{num_nuclei}_nuclei"
+# ECM: temporary tag -> final ID (0)
+subdomain_ids = entity_fs[2].array()
+if ecm_width > 0:
+    print(f"ECM: {len(ecm_fragments)} surfaces, {int(np.sum(subdomain_ids == ECM_TMP_TAG))} mesh cells")
+subdomain_ids[subdomain_ids == ECM_TMP_TAG] = ECM_TAG
+
+# ECM thickness goes in the filename (decimal point written as "p"), e.g.
+# cell_3_with_1_nuclei_ecm_0p5; no ECM keeps the original name.
+ecm_suffix = f"_ecm_{ecm_width:g}".replace(".", "p") if ecm_width > 0 else ""
+seed_suffix = f"_seed_{args.seed}" if args.seed is not None else ""
+fname_core = f"{output_folder}/cell_{cell_ID}_with_{num_nuclei}_nuclei{ecm_suffix}{seed_suffix}"
 fname_h5 = fname_core+".h5"
 with df.HDF5File(mesh.mpi_comm(), fname_h5, "w") as out:
     out.write(mesh, "mesh")
@@ -476,3 +570,9 @@ nuclei_data = {"angles" : angles_nuclei, "radi" : radi_nuclei}
 print("nucleus data", nuclei_data)
 fname_nuclei = fname_core+"_nuclei_angles.npy"
 np.save(fname_nuclei, nuclei_data)
+
+print("Geometry written:")
+print("  mesh + subdomains:", fname_h5)
+print("  for ParaView:     ", fname_pvd)
+print("  sarcomere angles: ", fname_npy)
+print("  nucleus data:     ", fname_nuclei)
