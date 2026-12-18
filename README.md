@@ -4,6 +4,8 @@ Generates 2D meshes of a cell built from sarcomeres, with Z-lines, cytoskeleton,
 
 ![Example geometries](examples.png)
 
+*Example geometries. Left: idealized cells. Right: spatially varying cells. From top to bottom: 0, 1 and 2 nuclei. All have an ECM layer (grey) around the cell.*
+
 ## Usage
 
 ```bash
